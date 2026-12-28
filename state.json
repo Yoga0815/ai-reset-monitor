@@ -25,17 +25,20 @@
     "date:codex:banked:2026-06-12",
     "date:codex:banked:2026-06-18",
     "date:codex:banked:2026-06-26",
+    "date:codex:banked:2026-06-27",
     "date:codex:banked:2026-06-29",
     "date:codex:banked:2026-07-02",
     "date:codex:banked:2026-07-12",
     "date:codex:banked:2026-07-13",
     "date:codex:banked:2026-08-21",
+    "date:codex:banked:2026-08-22",
     "date:codex:banked:2026-09-03",
     "date:codex:banked:2026-09-04",
     "date:codex:banked:2026-09-05",
     "date:codex:banked:2026-09-09",
     "date:codex:banked:2026-09-22",
     "date:codex:banked:2026-09-23",
+    "date:codex:banked:2026-09-26",
     "date:codex:banked:2026-09-30",
     "date:codex:banked:2026-10-07",
     "date:codex:banked:2026-10-08",
@@ -73,12 +76,14 @@
     "date:codex:reset:2026-06-16",
     "date:codex:reset:2026-06-18",
     "date:codex:reset:2026-06-26",
+    "date:codex:reset:2026-06-27",
     "date:codex:reset:2026-06-28",
     "date:codex:reset:2026-06-29",
     "date:codex:reset:2026-06-30",
     "date:codex:reset:2026-07-09",
     "date:codex:reset:2026-07-10",
     "date:codex:reset:2026-07-11",
+    "date:codex:reset:2026-07-12",
     "date:codex:reset:2026-07-13",
     "date:codex:reset:2026-07-14",
     "date:codex:reset:2026-07-16",
@@ -314,5 +319,22 @@
     "x_status:2136995636528726368",
     "x_status:2136995950824673692",
     "x_status:2137338978378641753"
-  ]
+  ],
+  "initialized_sources": [
+    "AIHOT Codex",
+    "CostGoat codex",
+    "CostGoat gemini",
+    "OpenTandem codex",
+    "OpenTandem gemini",
+    "Reset Tracker"
+  ],
+  "source_failures": {
+    "AIHOT Antigravity": {
+      "count": 1,
+      "alerted": false,
+      "error": "HTTPError(522)"
+    }
+  },
+  "baseline_at": "2026-12-28T10:48:36.270078+00:00",
+  "last_heartbeat_at": "2026-12-28T10:48:36.270078+00:00"
 }
