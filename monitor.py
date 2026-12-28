@@ -7,7 +7,8 @@ import smtplib
 import ssl
 import sys
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from email.utils import parsedate_to_datetime
@@ -16,6 +17,10 @@ from typing import Callable
 from urllib.request import Request, urlopen
 
 STATE = Path("state.json")
+POST_WINDOW = timedelta(hours=12)
+MAX_ALERT_AGE = timedelta(hours=72)
+HEARTBEAT_INTERVAL = timedelta(days=25)
+FAILURE_THRESHOLD = 12
 BJ = timezone(timedelta(hours=8))
 PRODUCTS = {"codex": "Codex（GPT）", "antigravity": "Antigravity（Gemini）"}
 AUTHORS = {"codex": {"thsottiaux", "ajambrosino"}, "antigravity": {"_mohansolo"}}
@@ -44,50 +49,111 @@ class Event:
     summary: str
     source: Source
     urls: tuple
+    when: datetime
 
     @property
     def fallback(self):
-        return f"{self.product}:{self.kind}:{self.day}"
+        return f"{self.product}:{self.day}"
 
     @property
     def keys(self):
         return ["x_status:" + url.rsplit("/", 1)[1] for url in self.urls]
 
 
-def event(src, product, kind, timestamp, summary, links):
-    # Use one date convention even when a site displays local calendar dates.
-    when = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-    day = when.astimezone(timezone.utc).date().isoformat() if when.tzinfo else when.date().isoformat()
+def tweet_time(tweet_id):
+    try:
+        millis = (int(tweet_id) >> 22) + 1288834974657
+        return datetime.fromtimestamp(millis / 1000, timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def utc_time(value):
+    if isinstance(value, datetime):
+        when = value
+    else:
+        value = (value or "").strip()
+        when = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if len(value) == 10:
+            when = when.replace(hour=23, minute=59, second=59)
+    return when.replace(tzinfo=timezone.utc) if not when.tzinfo else when.astimezone(timezone.utc)
+
+
+def publication(value):
+    if isinstance(value, str):
+        with suppress(ValueError):
+            when = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if when.tzinfo:
+                return utc_time(when)
+    return None
+
+
+def recent_posts(posts, source=None):
+    # Tracker can repeat an originalPosts URL in the separate source field.
     urls = {}
-    for link in links:
-        match = STATUS.search(link or "")
+    for post in posts or []:
+        if not isinstance(post, dict):
+            continue
+        match = STATUS.search(str(post.get("url") or ""))
         if match:
             author, number = match.groups()
-            urls[number] = f"https://x.com/{author.lower()}/status/{number}"
-    return Event(product, kind, day, " ".join(summary.split())[:450], src, tuple(urls.values()))
+            urls[number] = (f"https://x.com/{author.lower()}/status/{number}", post)
+    match = STATUS.search(str(source or ""))
+    if match:
+        author, number = match.groups()
+        urls.setdefault(number, (f"https://x.com/{author.lower()}/status/{number}", {}))
+    timed = []
+    for number, (url, post) in urls.items():
+        when = publication(post.get("publishedAt")) or tweet_time(number)
+        if when:
+            timed.append((when, url, post))
+    timed.sort(key=lambda entry: entry[0], reverse=True)
+    return [entry for entry in timed if timed[0][0] - entry[0] <= POST_WINDOW]
+
+
+def event(src, product, kind, timestamp, summary, posts):
+    when = posts[0][0] if posts else utc_time(timestamp)
+    day = when.date().isoformat()
+    return Event(product, kind, day, " ".join((summary or "").split())[:450], src,
+                 tuple(url for _, url, _ in posts), when)
+
+
+def parse_rows(src, rows, parse):
+    for row in rows or []:
+        try:
+            item = parse(row)
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError) as exc:
+            print(f"{src.name} skipped invalid record: {type(exc).__name__}", flush=True)
+            continue
+        if item:
+            yield item
 
 
 def tracker(src, data):
-    for row in json.loads(data)["events"]:
-        product = row["provider"]
-        if product in PRODUCTS and row["type"] in ("reset", "banked"):
-            links = [row.get("source")] + [post.get("url") for post in row["originalPosts"]]
-            yield event(src, product, row["type"], row.get("announcedAt") or row["at"],
-                        row["summary"], links)
+    def parse(row):
+        product = row.get("provider")
+        if product in PRODUCTS and row.get("type") in ("reset", "banked"):
+            posts = recent_posts(row.get("originalPosts"), row.get("source"))
+            return event(src, product, row["type"], row.get("announcedAt") or row.get("at"),
+                         row.get("summary"), posts)
+
+    yield from parse_rows(src, json.loads(data).get("events"), parse)
 
 
 def announcement(text, product):
     # Unclassified account activity includes replies about unrelated support issues.
     if re.search(r"\b(claude|grok|cursor|copilot)\b|reset (your |the )?(chats?|password|session|app)\b", text, re.I):
         return None
-    if product == "codex" and re.search(r"\b(antigravity|gemini)\b", text, re.I):
+    if re.search(r"\b(not|never|no|cannot|\w+n['’]t)\b[^.,;!?\n]{0,40}\b(reset(?:s|ting)?|refill(?:ed|ing)?)\b", text, re.I):
+        return None
+    if product == "codex" and re.search(r"\b(antigravity|gemini|agy)\b", text, re.I):
         return None
     if product == "antigravity" and re.search(r"\bcodex\b", text, re.I):
         return None
     if re.search(r"\b(banked resets?|reset (credits?|tokens?|vouchers?)|bank a reset)\b", text, re.I):
         return "banked"
     if re.search(r"\b(reset(?:s|ting)?|refill(?:ed|ing)?)\b", text, re.I) and re.search(
-        r"\b(quotas?|limits?|usage|codex|antigravity|gemini|everyone|all users)\b", text, re.I
+        r"\b(quotas?|limits?|usage|codex|antigravity|gemini|agy|everyone|all users)\b", text, re.I
     ):
         return "reset"
     return None
@@ -96,22 +162,37 @@ def announcement(text, product):
 def aihot(src, data):
     obj = json.loads(data)
     product = src.product
-    for row in obj["events"]:
-        if row["type"] not in ("direct_reset", "reset_credit"):
-            continue
-        posts = row["posts"]
-        summary = row["title"]
-        if posts:
-            summary += "。 " + (posts[0].get("text") or posts[0].get("originalText") or "")
-        yield event(src, product, KINDS[row["type"]], row.get("occurredOn") or row["createdAt"],
-                    summary, [post.get("url") for post in posts])
-    for post in obj["activities"]:
-        author = post["author"].lower()
-        if author not in AUTHORS[product] or post["eventIds"]:
-            continue
-        kind = announcement(post.get("originalText") or post["text"], product)
+
+    def parse_event(row):
+        if row.get("type") not in ("direct_reset", "reset_credit"):
+            return None
+        posts = [post for post in row.get("posts") or [] if isinstance(post, dict)]
+        recent = recent_posts(posts)
+        post = recent[0][2] if recent else (posts[0] if posts else {})
+        summary = row.get("title") or ""
+        body = (post.get("text") or post.get("originalText") or "").strip()
+        if body:
+            summary += "。 " + body
+        timestamp = publication(post.get("publishedAt")) or publication(row.get("createdAt"))
+        item = event(src, product, KINDS[row["type"]], timestamp or row.get("createdAt") or row.get("occurredOn"),
+                     summary, recent)
+        # The UTC calendar alias can come from the site even when X gives a more precise age.
+        if timestamp and item.when.date() != timestamp.date():
+            return replace(item, day=timestamp.date().isoformat())
+        return item
+
+    def parse_activity(post):
+        author = (post.get("author") or "").lower()
+        text = post.get("originalText") or post.get("text") or ""
+        if author not in AUTHORS[product] or post.get("eventIds") or text.lstrip().startswith("@"):
+            return None
+        kind = announcement(text, product)
         if kind:
-            yield event(src, product, kind, post["publishedAt"], post["text"], [post.get("url")])
+            return event(src, product, kind, post.get("publishedAt"), post.get("text") or text,
+                         recent_posts([post]))
+
+    yield from parse_rows(src, obj.get("events"), parse_event)
+    yield from parse_rows(src, obj.get("activities"), parse_activity)
 
 
 def costgoat(src, data):
@@ -119,21 +200,27 @@ def costgoat(src, data):
     if not script:
         raise ValueError("missing __NEXT_DATA__")
     rows = json.loads(script[1])["props"]["pageProps"]["tracker"]["events"]
-    for row in rows:
-        if row["brand"] == src.product and row["type"] in ("reset", "banked"):
-            yield event(src, src.product, row["type"], row["date"], row["summary"], [row.get("source")])
+
+    def parse(row):
+        if row.get("brand") == src.product and row.get("type") in ("reset", "banked"):
+            return event(src, src.product, row["type"], row.get("date"), row.get("summary"),
+                         recent_posts([], row.get("source")))
+
+    yield from parse_rows(src, rows, parse)
 
 
 def tandem(src, data):
-    for item in ET.fromstring(data).findall("channel/item"):
+    def parse(item):
         categories = [tag.text for tag in item.findall("category")]
         if src.product not in categories:
-            continue
+            return None
         kind = next((KINDS[c] for c in categories if c in ("reset", "credit_grant")), None)
         if kind:
-            when = parsedate_to_datetime(item.findtext("pubDate"))
-            yield event(src, src.product, kind, when.isoformat(), item.findtext("title"),
-                        [item.findtext("link"), item.findtext("description")])
+            posts = recent_posts([{"url": item.findtext("link")}, {"url": item.findtext("description")}])
+            when = posts[0][0] if posts else parsedate_to_datetime(item.findtext("pubDate") or "")
+            return event(src, src.product, kind, when, item.findtext("title"), posts)
+
+    yield from parse_rows(src, ET.fromstring(data).findall("channel/item"), parse)
 
 
 WATCH = "https://opentandem.org/tools/agent-quota-watch"
@@ -160,43 +247,95 @@ def fetch(src):
             data = gzip.decompress(data)
         if len(data) > 5000000:
             raise ValueError("response too large")
-        items = list(src.parse(src, data))
-        if not items:
-            raise ValueError("no matching records, check schema")
-        return items
+        return list(src.parse(src, data))
 
 
 def collect():
-    events, counts = [], []
+    events, counts, errors = [], {}, {}
     for src in SOURCES:
         try:
             items = fetch(src)
+            if not items:
+                raise ValueError("no matching records, check schema")
             events.extend(items)
-            counts.append(f"{src.name}：{len(items)} 条")
+            counts[src.name] = len(items)
             print(f"{src.name} HTTP 200 | {len(items)} records", flush=True)
         except Exception as exc:
-            print(f"{src.name} ERROR {type(exc).__name__}: {exc}", flush=True)
+            errors[src.name] = f"{type(exc).__name__}: {exc}"[:300]
+            print(f"{src.name} ERROR {errors[src.name]}", flush=True)
     if not events:
         raise RuntimeError("All feeds failed or contained no usable history")
-    return events, counts
+    return events, counts, errors
 
 
-def merge(events, seen):
-    # A dated alias is only used when one side lacks an X ID. Distinct tweets
-    # on the same day must still be able to trigger separate notifications.
+def aliases(item, offsets=(0, -1, 1)):
+    day = datetime.fromisoformat(item.day).date()
+    for offset in offsets:
+        date = day + timedelta(days=offset)
+        yield [f"{item.product}:{date}", f"{item.product}:reset:{date}", f"{item.product}:banked:{date}"]
+
+
+def claim_fallback(item, seen, offsets):
+    # Consume one date's claim, including both legacy kinds.
+    for group in aliases(item, offsets):
+        if any("fallback:" + alias in seen for alias in group):
+            for alias in group:
+                seen.discard("fallback:" + alias)
+            return True
+    return False
+
+
+def register_posts(item, seen):
+    known = seen.intersection(item.keys)
+    if known:
+        seen.add("date:" + item.fallback)
+        unseen = [(key, url) for key, url in zip(item.keys, item.urls) if key not in known]
+        if not unseen:
+            claim_fallback(item, seen, (0,))
+            return None
+        # Independently check Snowflakes in case the feed reused a publication time.
+        times = [tweet_time(key.split(":")[1]) for key in known]
+        if None in times:
+            claim_fallback(item, seen, (0,))
+            return None
+        latest = max(times)
+        newer = []
+        for key, url in unseen:
+            when = tweet_time(key.split(":")[1])
+            if when and when - latest > POST_WINDOW:
+                newer.append((when, url))
+            elif when and abs(when - latest) <= POST_WINDOW:
+                seen.add(key)
+        if not newer:
+            claim_fallback(item, seen, (0,))
+            return None
+        when = max(time for time, _ in newer)
+        item = replace(item, urls=tuple(url for _, url in newer), when=when, day=when.date().isoformat())
+    claimed = claim_fallback(item, seen, (0, -1, 1))
+    seen.update(item.keys)
+    seen.add("date:" + item.fallback)
+    return None if claimed else item
+
+
+def merge(events, seen, now=None, baseline=None, initialized=()):
     fresh = []
+    # Register IDs first so a date-only copy in this batch can't hide a second reset.
     for item in sorted(events, key=lambda x: not x.urls):
-        day = item.fallback
         if item.urls:
-            known = any(key in seen for key in item.keys) or "fallback:" + day in seen
-            seen.update(item.keys)
-            seen.add("date:" + day)
+            item = register_posts(item, seen)
+            if item is None:
+                continue
         else:
-            known = "date:" + day in seen or "fallback:" + day in seen
-            if not known:
-                seen.add("fallback:" + day)
-        if not known:
-            fresh.append(item)
+            known = any(prefix + alias in seen for group in aliases(item)
+                        for alias in group for prefix in ("date:", "fallback:"))
+            if known:
+                continue
+            seen.add("fallback:" + item.fallback)
+        if now and now - item.when > MAX_ALERT_AGE:
+            continue
+        if baseline and item.source.name not in initialized and item.when <= baseline:
+            continue
+        fresh.append(item)
     return fresh
 
 
@@ -205,22 +344,25 @@ def send(subject, body):
     code = os.environ["QQ_MAIL_AUTH_CODE"]
     if not user or not code:
         raise RuntimeError("Missing QQ SMTP secrets")
-    message = EmailMessage()
-    message["From"] = message["To"] = user
-    message["Subject"] = subject
-    message.set_content(body)
-    server = smtplib.SMTP_SSL("smtp.qq.com", 465, timeout=20, context=ssl.create_default_context())
+    server = None
     try:
+        message = EmailMessage()
+        message["From"] = message["To"] = user
+        message["Subject"] = subject
+        message.set_content(body)
+        server = smtplib.SMTP_SSL("smtp.qq.com", 465, timeout=20, context=ssl.create_default_context())
         server.login(user, code)
         server.send_message(message)
         print("QQ SMTP accepted message", flush=True)
-    except (OSError, smtplib.SMTPException) as exc:
-        raise RuntimeError(f"QQ SMTP {type(exc).__name__} ({getattr(exc, 'smtp_code', '-')})") from None
+    except Exception as exc:
+        raise RuntimeError(f"QQ SMTP failed ({type(exc).__name__})") from None
     finally:
-        try:
-            server.quit()
-        except Exception:
-            server.close()
+        if server is not None:
+            try:
+                server.quit()
+            except Exception:
+                with suppress(Exception):
+                    server.close()
 
 
 def describe(item, now):
@@ -234,27 +376,68 @@ def describe(item, now):
     ])
 
 
-def main():
+def save_state(state):
+    temp = STATE.with_suffix(".tmp")
+    temp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    temp.replace(STATE)
+
+
+def main(now=None):
     first = not STATE.exists()
-    seen = set() if first else set(json.loads(STATE.read_text(encoding="utf-8"))["seen"])
-    before = seen.copy()
-    events, counts = collect()
-    now = datetime.now(BJ).strftime("%Y-%m-%d %H:%M:%S")
-    fresh = merge(events, seen)
+    previous = {"seen": []} if first else json.loads(STATE.read_text(encoding="utf-8"))
+    events, counts, errors = collect()
+    now = now or datetime.now(timezone.utc)
+    local = now.astimezone(BJ).strftime("%Y-%m-%d %H:%M:%S")
+    baseline = publication(previous.get("baseline_at"))
+    initialized = set(previous.get("initialized_sources", []))
+    seen = set(previous["seen"])
+    fresh = merge(events, seen, now, baseline, initialized)
+
+    failures = {}
+    pending = []
+    for name, error in errors.items():
+        prior = previous.get("source_failures", {}).get(name, {})
+        alerted = prior.get("alerted", False)
+        count = FAILURE_THRESHOLD if alerted else min(prior.get("count", 0) + 1, FAILURE_THRESHOLD)
+        failures[name] = {
+            "count": count,
+            "alerted": alerted,
+            "last_error": prior.get("last_error", error) if alerted else error,
+        }
+        if count >= FAILURE_THRESHOLD and not alerted:
+            pending.append(name)
+
+    state = dict(previous, seen=sorted(seen), initialized_sources=sorted(initialized.union(counts)),
+                 source_failures=failures)
+    if not baseline:
+        state["baseline_at"] = now.isoformat()
+    heartbeat = publication(previous.get("last_heartbeat_at"))
+    if not heartbeat or now - heartbeat >= HEARTBEAT_INTERVAL:
+        state["last_heartbeat_at"] = now.isoformat()
+
     if first:
-        send("多源监控已启动", f"发现时间：{now}（北京时间 UTC+8）\n已建立历史基准，以下为去重前条数。\n"
-             + "\n".join(counts))
+        successes = "\n".join(f"{name}：{count} 条" for name, count in counts.items())
+        send("多源监控已启动", f"发现时间：{local}（北京时间 UTC+8）\n已建立历史基准。\n"
+             f"成功源（去重前）：\n{successes}\n失败源：{'、'.join(errors) or '无'}")
     elif fresh:
         subject = "、".join(sorted({PRODUCTS[x.product] for x in fresh}))
         send(f"【{subject}】{len(fresh)} 条额度重置或重置券公告",
-             "\n\n".join(describe(item, now) for item in fresh))
-    if seen != before:
-        temp = STATE.with_suffix(".tmp")
-        temp.write_text(json.dumps({"seen": sorted(seen)}, indent=2) + "\n", encoding="utf-8")
-        temp.replace(STATE)
-        print(f"state.json updated | baseline={first} | new alerts={0 if first else len(fresh)}")
-    else:
-        print("No new events or state changes")
+             "\n\n".join(describe(item, local) for item in fresh))
+
+    if pending:
+        # A failed second delivery must not replay the already accepted reset email.
+        if first or fresh:
+            save_state(state)
+        send("【监控告警】数据源持续异常", "\n".join(
+            f"{name} 连续失败 {failures[name]['count']} 次：{errors[name]}" for name in pending))
+        for name in pending:
+            failures[name]["alerted"] = True
+    if state != previous:
+        save_state(state)
+
+    missing = PRODUCTS.keys() - {item.product for item in events}
+    if missing:
+        raise RuntimeError("No usable records for: " + ", ".join(sorted(missing)))
 
 
 if __name__ == "__main__":

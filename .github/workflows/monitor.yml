@@ -2,10 +2,10 @@ name: AI reset monitor
 
 on:
   schedule:
-    # 每 15 分钟检查一次。GitHub 在整点等高峰期可能延迟或跳过调度。
+    # 避开整点和整刻钟的拥堵，每 15 分钟检查一次。GitHub 仍可能延迟或跳过调度。
     # 公开仓库连续 60 天没有活动（例如长期无提交）可能被自动停用定时任务。
     # 遇到休眠时在 Actions 页面重新启用工作流。
-    - cron: '*/15 * * * *'
+    - cron: '4,19,34,49 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -24,13 +24,18 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
       - name: Monitor public resets and notify by QQ Mail
+        id: monitor
         env:
           QQ_MAIL_USER: ${{ secrets.QQ_MAIL_USER }}
           QQ_MAIL_AUTH_CODE: ${{ secrets.QQ_MAIL_AUTH_CODE }}
         run: python3 -u monitor.py
       - name: Save state changes
+        if: always() && steps.monitor.outcome != 'skipped'
+        env:
+          BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          if [[ -z "$(git status --porcelain -- state.json)" ]]; then
+          changes=$(git status --porcelain -- state.json)
+          if [[ -z "$changes" ]]; then
             echo "No state change"
             exit 0
           fi
@@ -38,4 +43,18 @@ jobs:
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -- state.json
           git commit -m "Update reset monitor state" -- state.json
-          git push origin HEAD:"${{ github.event.repository.default_branch }}"
+          for attempt in 0 1 2 3 4; do
+            if git push origin HEAD:"$BRANCH"; then
+              exit 0
+            fi
+            if [[ "$attempt" == 4 ]]; then
+              exit 1
+            fi
+            sleep 5
+            if ! git pull --rebase origin "$BRANCH"; then
+              # A real state conflict needs inspection. Retry transient fetch errors.
+              if [[ -d .git/rebase-merge || -d .git/rebase-apply ]]; then
+                exit 1
+              fi
+            fi
+          done
