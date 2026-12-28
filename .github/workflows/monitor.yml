@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ai-reset-monitor
@@ -17,28 +17,76 @@ concurrency:
 
 jobs:
   monitor:
+    permissions:
+      contents: read
+    outputs:
+      state_changed: ${{ steps.state.outputs.changed }}
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
       - name: Monitor public resets and notify by QQ Mail
         id: monitor
         env:
           QQ_MAIL_USER: ${{ secrets.QQ_MAIL_USER }}
           QQ_MAIL_AUTH_CODE: ${{ secrets.QQ_MAIL_AUTH_CODE }}
         run: python3 -u monitor.py
-      - name: Save state changes
+      - name: Check state changes
+        id: state
         if: always() && steps.monitor.outcome != 'skipped'
+        run: |
+          changes=$(git status --porcelain -- state.json)
+          if [[ -n "$changes" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always() && steps.state.outputs.changed == 'true'
+        with:
+          name: monitor-state
+          path: state.json
+          retention-days: 1
+          if-no-files-found: error
+
+  save-state:
+    needs: monitor
+    if: always() && needs.monitor.outputs.state_changed == 'true'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: monitor-state
+          path: _state_artifact
+      - name: Validate and save state changes
         env:
           BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          changes=$(git status --porcelain -- state.json)
-          if [[ -z "$changes" ]]; then
-            echo "No state change"
-            exit 0
-          fi
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          def reject_constant(value):
+              raise SystemExit("Invalid JSON constant")
+
+          artifact = Path("_state_artifact/state.json")
+          allowed = {"seen", "baseline_at", "initialized_sources", "source_failures", "last_heartbeat_at"}
+          state = json.loads(artifact.read_text(encoding="utf-8"), parse_constant=reject_constant)
+          if not isinstance(state, dict) or state.keys() - allowed:
+              raise SystemExit("Invalid state object or unknown fields")
+          seen = state.get("seen")
+          if not isinstance(seen, list) or not all(isinstance(key, str) for key in seen):
+              raise SystemExit("Invalid seen list")
+          artifact.replace("state.json")
+          PY
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -- state.json

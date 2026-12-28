@@ -14,10 +14,11 @@ from email.message import EmailMessage
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Callable
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 STATE = Path("state.json")
-POST_WINDOW = timedelta(hours=12)
+POST_WINDOW = timedelta(hours=6)
 MAX_ALERT_AGE = timedelta(hours=72)
 HEARTBEAT_INTERVAL = timedelta(days=25)
 FAILURE_THRESHOLD = 12
@@ -53,7 +54,7 @@ class Event:
 
     @property
     def fallback(self):
-        return f"{self.product}:{self.day}"
+        return f"{self.product}:{self.kind}:{self.day}"
 
     @property
     def keys(self):
@@ -250,6 +251,12 @@ def fetch(src):
         return list(src.parse(src, data))
 
 
+def error_code(exc):
+    if isinstance(exc, HTTPError):
+        return f"HTTPError({exc.code})"
+    return type(exc).__name__
+
+
 def collect():
     events, counts, errors = [], {}, {}
     for src in SOURCES:
@@ -261,22 +268,25 @@ def collect():
             counts[src.name] = len(items)
             print(f"{src.name} HTTP 200 | {len(items)} records", flush=True)
         except Exception as exc:
-            errors[src.name] = f"{type(exc).__name__}: {exc}"[:300]
+            errors[src.name] = error_code(exc)
             print(f"{src.name} ERROR {errors[src.name]}", flush=True)
-    if not events:
-        raise RuntimeError("All feeds failed or contained no usable history")
     return events, counts, errors
 
 
-def aliases(item, offsets=(0, -1, 1)):
+def aliases(item, offsets=(0,)):
     day = datetime.fromisoformat(item.day).date()
     for offset in offsets:
         date = day + timedelta(days=offset)
-        yield [f"{item.product}:{date}", f"{item.product}:reset:{date}", f"{item.product}:banked:{date}"]
+        yield (f"{item.product}:{item.kind}:{date}", f"{item.product}:{date}")
 
 
-def claim_fallback(item, seen, offsets):
-    # Consume one date's claim, including both legacy kinds.
+def claim_fallback(item, seen, adjacent=True):
+    offsets = [0]
+    if adjacent:
+        if item.when.hour < 8:
+            offsets.append(-1)
+        elif item.when.hour >= 16:
+            offsets.append(1)
     for group in aliases(item, offsets):
         if any("fallback:" + alias in seen for alias in group):
             for alias in group:
@@ -291,12 +301,12 @@ def register_posts(item, seen):
         seen.add("date:" + item.fallback)
         unseen = [(key, url) for key, url in zip(item.keys, item.urls) if key not in known]
         if not unseen:
-            claim_fallback(item, seen, (0,))
+            claim_fallback(item, seen, adjacent=False)
             return None
         # Independently check Snowflakes in case the feed reused a publication time.
         times = [tweet_time(key.split(":")[1]) for key in known]
         if None in times:
-            claim_fallback(item, seen, (0,))
+            claim_fallback(item, seen, adjacent=False)
             return None
         latest = max(times)
         newer = []
@@ -307,11 +317,11 @@ def register_posts(item, seen):
             elif when and abs(when - latest) <= POST_WINDOW:
                 seen.add(key)
         if not newer:
-            claim_fallback(item, seen, (0,))
+            claim_fallback(item, seen, adjacent=False)
             return None
         when = max(time for time, _ in newer)
         item = replace(item, urls=tuple(url for _, url in newer), when=when, day=when.date().isoformat())
-    claimed = claim_fallback(item, seen, (0, -1, 1))
+    claimed = claim_fallback(item, seen, adjacent=True)
     seen.update(item.keys)
     seen.add("date:" + item.fallback)
     return None if claimed else item
@@ -320,7 +330,13 @@ def register_posts(item, seen):
 def merge(events, seen, now=None, baseline=None, initialized=()):
     fresh = []
     # Register IDs first so a date-only copy in this batch can't hide a second reset.
-    for item in sorted(events, key=lambda x: not x.urls):
+    initial_seen = set(seen)
+    for item in sorted(events, key=lambda x: (
+        not x.urls, not any(k in initial_seen for k in x.keys), -len(x.keys),
+        tuple(sorted(x.keys)), x.day, x.kind, x.source.name,
+        # Break ties between distinct rows from the same feed.
+        x.product, x.when, x.urls, x.summary,
+    )):
         if item.urls:
             item = register_posts(item, seen)
             if item is None:
@@ -366,11 +382,17 @@ def send(subject, body):
 
 
 def describe(item, now):
+    authors = sorted({match[1].lower() for url in item.urls if (match := STATUS.search(url))})
+    labels = []
+    for author in authors:
+        status = "已核验核心关注账号" if author in AUTHORS[item.product] else "非核心关注账号，请点击原帖核实"
+        labels.append(f"@{author}（{status}）")
     return "\n".join([
         f"【{PRODUCTS[item.product]}】{LABEL[item.kind]}",
         f"摘要：{item.summary}",
         f"首发检测来源：{item.source.name}",
         f"发现时间：{now}（北京时间 UTC+8）",
+        "推文作者：" + ("、".join(labels) or "来源未提供原帖链接（请打开来源页核实）"),
         "原始 X：" + (" ".join(item.urls) or "来源未提供"),
         f"来源页：{item.source.page}",
     ])
@@ -386,6 +408,8 @@ def main(now=None):
     first = not STATE.exists()
     previous = {"seen": []} if first else json.loads(STATE.read_text(encoding="utf-8"))
     events, counts, errors = collect()
+    if first and not events:
+        raise RuntimeError("All feeds failed or contained no usable history")
     now = now or datetime.now(timezone.utc)
     local = now.astimezone(BJ).strftime("%Y-%m-%d %H:%M:%S")
     baseline = publication(previous.get("baseline_at"))
@@ -402,7 +426,7 @@ def main(now=None):
         failures[name] = {
             "count": count,
             "alerted": alerted,
-            "last_error": prior.get("last_error", error) if alerted else error,
+            "error": prior.get("error", error) if alerted else error,
         }
         if count >= FAILURE_THRESHOLD and not alerted:
             pending.append(name)
@@ -412,7 +436,7 @@ def main(now=None):
     if not baseline:
         state["baseline_at"] = now.isoformat()
     heartbeat = publication(previous.get("last_heartbeat_at"))
-    if not heartbeat or now - heartbeat >= HEARTBEAT_INTERVAL:
+    if events and (not heartbeat or now - heartbeat >= HEARTBEAT_INTERVAL):
         state["last_heartbeat_at"] = now.isoformat()
 
     if first:
@@ -428,13 +452,21 @@ def main(now=None):
         # A failed second delivery must not replay the already accepted reset email.
         if first or fresh:
             save_state(state)
-        send("【监控告警】数据源持续异常", "\n".join(
-            f"{name} 连续失败 {failures[name]['count']} 次：{errors[name]}" for name in pending))
+        subject = "【监控告警】数据源持续异常" if events else "【监控告警】全部数据源持续异常"
+        try:
+            send(subject, "\n".join(
+                f"{name} 连续失败 {failures[name]['count']} 次：{failures[name]['error']}" for name in pending))
+        except Exception:
+            if not events and state != previous:
+                save_state(state)
+            raise
         for name in pending:
             failures[name]["alerted"] = True
     if state != previous:
         save_state(state)
 
+    if not events:
+        raise RuntimeError("All feeds failed or contained no usable history")
     missing = PRODUCTS.keys() - {item.product for item in events}
     if missing:
         raise RuntimeError("No usable records for: " + ", ".join(sorted(missing)))

@@ -1,20 +1,29 @@
 """Offline regression tests. All state and mail destinations are test doubles."""
 import io
 import json
+import re
+import shutil
+import subprocess
+import sys
 import tempfile
+import textwrap
 import traceback
 import unittest
 from contextlib import redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from itertools import permutations
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import DEFAULT, patch
+from urllib.error import HTTPError
 
 import monitor as m
 
 
 TRACKER, HOT, GEMINI, COST, RSS = m.SOURCES[:5]
+ALL_SOURCES = tuple(m.SOURCES)
+EARLIER = "2136995593327456383"
 OLD = "2136995950824673692"
 NEW = "2137338978378641753"
 NOW = datetime(2026, 12, 28, 12, tzinfo=timezone.utc)
@@ -41,6 +50,33 @@ def hot_event(**fields):
 
 
 class DedupTests(unittest.TestCase):
+    def test_december_27_bundle_all_orders(self):
+        bundle = hot_event(posts=[{"url": url(EARLIER)}, {"url": url(OLD)}])
+        self.assertEqual(set(bundle.keys), {"x_status:" + EARLIER, "x_status:" + OLD})
+        single = record(COST, number=OLD)
+        plain = record(TRACKER, when=bundle.when)
+        for batch in permutations([bundle, single, plain]):
+            for known in (set(), {"x_status:" + EARLIER}):
+                seen = known.copy()
+                self.assertEqual(m.merge(batch, seen, NOW), [] if known else [bundle])
+                self.assertEqual(seen, set(bundle.keys) | {"date:codex:reset:2026-12-27"})
+
+    def test_same_day_over_six_hours(self):
+        morning = record(number=OLD)
+        later = record(number=snowflake(morning.when + timedelta(hours=6, seconds=1)))
+        self.assertEqual(morning.day, later.day)
+        bundle = hot_event(posts=[{"url": morning.urls[0]}, {"url": later.urls[0]}])
+        self.assertEqual(bundle.urls, later.urls)
+        seen = set()
+        self.assertEqual(m.merge([morning], seen), [morning])
+        self.assertEqual(m.merge([later], seen), [later])
+
+    def test_same_source_ties(self):
+        item = record(number=NEW, summary="A")
+        copy = replace(item, summary="B")
+        for batch in permutations([item, copy]):
+            self.assertEqual(m.merge(batch, set()), [item])
+
     def test_cross_source_and_second_reset(self):
         first = record(number=NEW)
         copy = replace(first, source=COST, kind="banked", day="2026-12-29")
@@ -48,37 +84,53 @@ class DedupTests(unittest.TestCase):
         seen = set()
         self.assertEqual(m.merge([first, copy, second], seen), [first, second])
         self.assertEqual(m.merge([copy, second], seen), [])
-        self.assertNotIn("date:codex:banked:2026-12-29", seen)
+        self.assertIn("date:codex:banked:2026-12-29", seen)
+
+    def test_plain_events_by_day_and_kind(self):
+        seen = set()
+        for offset, kind in [(0, "reset"), (0, "banked"), (1, "banked"), (1, "reset")]:
+            item = record(when=NOW + timedelta(days=offset), kind=kind)
+            self.assertEqual(m.merge([item], seen), [item])
+            self.assertIn(f"fallback:codex:{kind}:{item.day}", seen)
+            self.assertEqual(m.merge([item], seen), [])
+        for prefix in ("date:", "fallback:"):
+            self.assertEqual(m.merge([record()], {prefix + "codex:2026-12-28"}), [])
+            for key in ("codex:2026-12-27", "codex:banked:2026-12-28", "antigravity:reset:2026-12-28"):
+                self.assertEqual(m.merge([record()], {prefix + key}), [record()])
 
     def test_claim_then_second_reset(self):
-        for offset in (0, -1, 1):
-            with self.subTest(offset=offset):
+        for hour, offset, claim in [(12, 0, True), (7, -1, True), (16, 1, True),
+                                    (8, -1, False), (15, 1, False), (7, 1, False), (16, -1, False)]:
+            with self.subTest(hour=hour, offset=offset):
+                when = NOW.replace(hour=hour)
+                item = record(number=snowflake(when))
+                plain = record(when=when + timedelta(days=offset))
                 seen = set()
-                plain = record(when=NOW + timedelta(days=offset), kind="banked")
                 self.assertEqual(m.merge([plain], seen), [plain])
-                self.assertEqual(seen, {"fallback:" + plain.fallback})
-                self.assertEqual(m.merge([record(number=NEW)], seen), [])
-                self.assertEqual(seen, {"date:codex:2026-12-28", "x_status:" + NEW})
-                second = record(number=int(NEW) + 1)
+                legacy = "fallback:codex:" + plain.day
+                seen.add(legacy)
+                self.assertEqual(m.merge([item], seen), [] if claim else [item])
+                self.assertEqual("fallback:" + plain.fallback in seen, not claim)
+                self.assertEqual(legacy in seen, not claim)
+                self.assertIn("date:codex:reset:2026-12-28", seen)
+                second = record(number=snowflake(when + timedelta(seconds=1)))
                 self.assertEqual(m.merge([second], seen), [second])
-
-    def test_legacy_and_adjacent_date_keys(self):
-        for prefix in ("date:", "fallback:"):
-            for kind in ("", "reset:", "banked:"):
-                seen = {prefix + "codex:" + kind + "2026-12-27"}
-                self.assertEqual(m.merge([record()], seen), [])
-                self.assertEqual(m.merge([record(when=NOW - timedelta(days=2))], seen), [])
-                item = record(number=NEW)
-                self.assertEqual(m.merge([item], seen), [] if prefix == "fallback:" else [item])
-                self.assertFalse(any(key.startswith("fallback:") for key in seen))
-        self.assertEqual(m.merge([record()], {"date:codex:2026-12-26"}), [record()])
 
     def test_legacy_claim_already_has_id(self):
         seen = {"fallback:codex:reset:2026-12-28", "fallback:codex:banked:2026-12-28",
                 "date:codex:reset:2026-12-28", "x_status:" + NEW}
         second = record(number=int(NEW) + 2)
         self.assertEqual(m.merge([record(number=NEW), second], seen), [second])
-        self.assertFalse(any(key.startswith("fallback:") for key in seen))
+        self.assertNotIn("fallback:codex:reset:2026-12-28", seen)
+        self.assertIn("fallback:codex:banked:2026-12-28", seen)
+        credit = record(number=int(NEW) + 3, kind="banked")
+        self.assertEqual(m.merge([credit], seen), [])
+        self.assertNotIn("fallback:codex:banked:2026-12-28", seen)
+        # An already-known boundary-hour tweet must not steal another day's fresh fallback.
+        prev_late = record(number=snowflake(datetime(2026, 12, 27, 20, tzinfo=timezone.utc)))
+        boundary_seen = {prev_late.keys[0], "fallback:codex:reset:2026-12-28"}
+        self.assertEqual(m.merge([prev_late], boundary_seen), [])
+        self.assertIn("fallback:codex:reset:2026-12-28", boundary_seen)
 
     def test_real_bundle_both_parsers(self):
         posts = [{"url": url(OLD), "text": "preview"}, {"url": url(NEW), "text": "live"}]
@@ -108,7 +160,7 @@ class DedupTests(unittest.TestCase):
         self.assertNotIn("fallback:codex:2026-12-28", seen)
 
     def test_thread_boundary_and_latest_known(self):
-        boundary = int(OLD) + (43200000 << 22)
+        boundary = int(OLD) + (21600000 << 22)
         later = boundary + (1 << 22)
         item = replace(record(number=OLD), urls=(url(OLD), url(boundary), url(later)))
         seen = {"x_status:" + OLD, "x_status:" + str(boundary)}
@@ -131,6 +183,17 @@ class DedupTests(unittest.TestCase):
 
 
 class ParserTests(unittest.TestCase):
+    def test_author_labels(self):
+        for src, author in [(HOT, "thsottiaux"), (HOT, "ajambrosino"), (GEMINI, "_mohansolo")]:
+            item = replace(record(src), urls=(f"https://x.com/{author}/status/{NEW}",))
+            self.assertIn(f"推文作者：@{author}（已核验核心关注账号）", m.describe(item, NOW))
+        item = hot_event(posts=[{"url": url(OLD)}, {"url": f"https://x.com/_AnshulR/status/{EARLIER}"},
+                                {"url": url(int(OLD) + 1)}])
+        body = m.describe(item, NOW)
+        self.assertEqual(body.count("@thsottiaux（已核验核心关注账号）"), 1)
+        self.assertIn("@_anshulr（非核心关注账号，请点击原帖核实）", body)
+        self.assertIn("推文作者：来源未提供原帖链接（请打开来源页核实）", m.describe(record(), NOW))
+
     def test_utc_and_empty_body(self):
         row = {"createdAt": "2026-12-28T01:00:00+08:00"}
         item = hot_event(posts=[{"publishedAt": "2026-12-27T01:00:00+08:00", "text": None}], **row)
@@ -223,16 +286,77 @@ class RunTests(unittest.TestCase):
         self.feeds[TRACKER].append(record(TRACKER, NOW - timedelta(days=4)))
         m.main(now=self.clock)
         self.mail.assert_called_once()
-        self.assertIn("fallback:codex:2026-12-24", self.state()["seen"])
+        self.assertIn("fallback:codex:reset:2026-12-24", self.state()["seen"])
 
-    def test_all_failed(self):
-        m.main(now=self.clock)
-        before = self.path.read_bytes()
+    def test_first_run_all_failed(self):
         self.feeds.clear()
         with self.assertRaisesRegex(RuntimeError, "All feeds failed"):
             m.main(now=self.clock)
-        self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse(self.path.exists())
+        self.mail.assert_not_called()
+
+    def test_all_failed(self):
+        with patch.object(m, "SOURCES", ALL_SOURCES):
+            self.feeds = {src: [record(src)] for src in m.SOURCES}
+            m.main(now=self.clock)
+            self.mail.reset_mock()
+            self.feeds.clear()
+            for count in range(1, 13):
+                self.clock += timedelta(minutes=15)
+                with self.assertRaisesRegex(RuntimeError, "All feeds failed or contained no usable history"):
+                    m.main(now=self.clock)
+                self.assertEqual(self.state()["source_failures"], {
+                    src.name: {"count": count, "alerted": count == 12, "error": "ValueError"}
+                    for src in m.SOURCES
+                })
+                if count < 12:
+                    self.mail.assert_not_called()
+            self.mail.assert_called_once()
+            subject, body = self.mail.call_args.args
+            self.assertEqual(subject, "【监控告警】全部数据源持续异常")
+            for src in m.SOURCES:
+                self.assertIn(src.name, body)
+            self.mocks["fetch"].side_effect = RuntimeError("changed error")
+            with patch.object(m, "save_state") as save, self.assertRaisesRegex(RuntimeError, "All feeds failed"):
+                m.main(now=self.clock + m.HEARTBEAT_INTERVAL)
+            save.assert_not_called()
+            self.mail.assert_called_once()
+
+    def test_outage_alert_delivery_retry(self):
+        self.path.write_text('{"seen": []}', encoding="utf-8")
+        self.feeds.clear()
+        with patch.object(m, "FAILURE_THRESHOLD", 1):
+            self.mail.side_effect = RuntimeError("mail failed")
+            with self.assertRaisesRegex(RuntimeError, "mail failed"):
+                m.main(now=self.clock)
+            self.assertEqual(self.state()["source_failures"][HOT.name],
+                             {"count": 1, "alerted": False, "error": "ValueError"})
+            self.mail.side_effect = None
+            with self.assertRaisesRegex(RuntimeError, "All feeds failed"):
+                m.main(now=self.clock)
+            self.assertTrue(self.state()["source_failures"][HOT.name]["alerted"])
+
+    def test_safe_error_codes_and_legacy_cleanup(self):
+        secret = "canary-sensitive-" + "x" * 1000
+        old = {src.name: {"count": 11, "alerted": False, "last_error": secret} for src in (TRACKER, HOT)}
+        prior = {"seen": ["date:codex:reset:2026-12-28", "date:antigravity:reset:2026-12-28"],
+                 "source_failures": old}
+        self.path.write_text(json.dumps(prior), encoding="utf-8")
+        self.mocks["fetch"].side_effect = [
+            HTTPError("https://example.invalid/" + secret, 503, secret, {"header": secret}, None),
+            RuntimeError(secret), [record(GEMINI), record()],
+        ]
+        m.main(now=self.clock)
+        self.assertEqual(self.state()["source_failures"], {
+            TRACKER.name: {"count": 12, "alerted": True, "error": "HTTPError(503)"},
+            HOT.name: {"count": 12, "alerted": True, "error": "RuntimeError"},
+        })
         self.mail.assert_called_once()
+        self.assertIn("HTTPError(503)", self.mail.call_args.args[1])
+        self.assertIn("RuntimeError", self.mail.call_args.args[1])
+        for output in (self.log.getvalue(), self.path.read_text(encoding="utf-8"), str(self.mail.call_args)):
+            self.assertNotIn("canary", output)
+            self.assertNotIn("example.invalid", output)
 
     def test_startup_delivery_failure(self):
         self.mail.side_effect = RuntimeError("mail failed")
@@ -331,6 +455,82 @@ class RunTests(unittest.TestCase):
                     else:
                         self.fail("SMTP error did not fail the run")
                     self.assertEqual(self.path.read_bytes(), before)
+
+
+class WorkflowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        workflow = Path(__file__).parent / ".github" / "workflows" / "monitor.yml"
+        cls.workflow = workflow.read_text(encoding="utf-8")
+        cls.scripts = [textwrap.dedent(block) for block in re.findall(
+            r"^        run: \|\n((?:          .*\n|\n)+)", cls.workflow, re.M)]
+
+    def test_action_pins_and_permissions(self):
+        actions = re.findall(r"\buses:\s+(\S+)", self.workflow)
+        self.assertEqual(actions, [
+            "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+            "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+            "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+            "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+        ])
+        for action in actions:
+            self.assertRegex(action, r"@[0-9a-f]{40}$")
+        top, jobs = self.workflow.split("\njobs:\n")
+        monitor, save = jobs.split("\n  save-state:\n")
+        self.assertIn("permissions:\n  contents: read", top)
+        self.assertIn("cron: '4,19,34,49 * * * *'", top)
+        self.assertIn("group: ai-reset-monitor\n  cancel-in-progress: false", top)
+        self.assertIn("permissions:\n      contents: read", monitor)
+        self.assertNotIn("contents: write", monitor)
+        self.assertIn("permissions:\n      contents: write", save)
+        self.assertNotIn("secrets.", top + save)
+        steps = monitor.split("\n      - ")
+        self.assertEqual([step for step in steps if "secrets." in step],
+                         [step for step in steps if "run: python3 -u monitor.py" in step])
+        self.assertEqual(monitor.count("secrets.QQ_MAIL_"), 2)
+        self.assertIn("always() && steps.monitor.outcome != 'skipped'", monitor)
+        self.assertIn("state_changed: ${{ steps.state.outputs.changed }}", monitor)
+        self.assertIn("always() && steps.state.outputs.changed == 'true'", monitor)
+        self.assertIn("needs: monitor", save)
+        self.assertIn("always() && needs.monitor.outputs.state_changed == 'true'", save)
+        self.assertIn("name: monitor-state\n          path: state.json", monitor)
+        self.assertIn("retention-days: 1", monitor)
+        self.assertIn("if-no-files-found: error", monitor)
+        self.assertIn("name: monitor-state\n          path: _state_artifact", save)
+        self.assertIn("git add -- state.json", save)
+        self.assertIn("git pull --rebase", save)
+
+    def test_bash_syntax(self):
+        bash = shutil.which("bash")
+        if sys.platform == "win32" and shutil.which("git"):
+            git_bash = Path(shutil.which("git")).parents[1] / "bin" / "bash.exe"
+            if git_bash.exists():
+                bash = str(git_bash)
+        self.assertIsNotNone(bash, "Bash is required for workflow syntax checks")
+        self.assertEqual(len(self.scripts), 2)
+        for script in self.scripts:
+            result = subprocess.run([bash, "-n"], input=script, encoding="utf-8", capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_artifact_validation_before_replace(self):
+        # Exercise only the Python heredoc, in a throwaway checkout.
+        validator = self.scripts[1].split("python3 - <<'PY'\n")[1].split("\nPY\n")[0]
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "state.json"
+            artifact = Path(folder) / "_state_artifact" / "state.json"
+            artifact.parent.mkdir()
+            target.write_bytes(b"original")
+            for invalid in ["{", "[]", "{}", '{"seen": [], "extra": 1}', '{"seen": "bad"}',
+                            '{"seen": [1]}', '{"seen": [], "baseline_at": NaN}']:
+                artifact.write_text(invalid, encoding="utf-8")
+                result = subprocess.run([sys.executable, "-I", "-c", validator], cwd=folder, capture_output=True)
+                self.assertNotEqual(result.returncode, 0, invalid)
+                self.assertEqual(target.read_bytes(), b"original")
+            valid = {"seen": ["x_status:" + NEW], "baseline_at": NOW.isoformat(), "initialized_sources": [],
+                     "source_failures": {}, "last_heartbeat_at": NOW.isoformat()}
+            artifact.write_text(json.dumps(valid), encoding="utf-8")
+            subprocess.run([sys.executable, "-I", "-c", validator], cwd=folder, check=True)
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8")), valid)
 
 
 REAL_SEND = m.send
