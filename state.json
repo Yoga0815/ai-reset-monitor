@@ -321,6 +321,7 @@
     "x_status:2137338978378641753"
   ],
   "initialized_sources": [
+    "AIHOT Antigravity",
     "AIHOT Codex",
     "CostGoat codex",
     "CostGoat gemini",
@@ -328,13 +329,7 @@
     "OpenTandem gemini",
     "Reset Tracker"
   ],
-  "source_failures": {
-    "AIHOT Antigravity": {
-      "count": 2,
-      "alerted": false,
-      "error": "HTTPError(522)"
-    }
-  },
+  "source_failures": {},
   "baseline_at": "2026-12-28T10:48:36.270078+00:00",
   "last_heartbeat_at": "2026-12-28T10:48:36.270078+00:00"
 }
