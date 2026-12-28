@@ -78,13 +78,36 @@ class DedupTests(unittest.TestCase):
             self.assertEqual(m.merge(batch, set()), [item])
 
     def test_cross_source_and_second_reset(self):
-        first = record(number=NEW)
-        copy = replace(first, source=COST, kind="banked", day="2026-12-29")
+        first = record(number=NEW, summary="full reset")
+        copy = replace(first, source=COST, kind="banked", day="2026-12-29", summary="banked credit")
         second = record(number=int(NEW) + 100)
         seen = set()
-        self.assertEqual(m.merge([first, copy, second], seen), [first, second])
+        merged, other = m.merge([first, copy, second], seen)
+        self.assertEqual(merged.urls, first.urls)
+        self.assertEqual(merged.all_kinds, ("reset", "banked"))
+        self.assertIn("full reset", merged.summary)
+        self.assertIn("banked credit", merged.summary)
+        self.assertIn("【Codex（GPT）】额度重置 + 重置券", m.describe(merged, NOW))
+        self.assertEqual(other, second)
         self.assertEqual(m.merge([copy, second], seen), [])
         self.assertIn("date:codex:banked:2026-12-29", seen)
+        self.assertIn("date:codex:reset:2026-12-28", seen)
+
+    def test_dual_benefit_same_tweet_all_orders(self):
+        # Mirrors June 18 (2067399435009622521) & June 29 (2071740419030053227) double-benefit posts.
+        tid = "2067399435009622521"
+        reset_ev = record(HOT, number=tid, kind="reset", summary="完整额度重置")
+        banked_ev = record(HOT, number=tid, kind="banked", summary="额外存入重置卡")
+        tracker_ev = record(TRACKER, number=tid, kind="reset", summary="Public reset announcement.")
+        for batch in permutations([reset_ev, banked_ev, tracker_ev]):
+            seen = set()
+            fresh = m.merge(batch, seen)
+            self.assertEqual(len(fresh), 1)
+            self.assertEqual(fresh[0].all_kinds, ("reset", "banked"))
+            body = m.describe(fresh[0], NOW)
+            self.assertIn("【Codex（GPT）】额度重置 + 重置券", body)
+            self.assertIn("完整额度重置", body)
+            self.assertIn("额外存入重置卡", body)
 
     def test_plain_events_by_day_and_kind(self):
         seen = set()
@@ -186,12 +209,12 @@ class ParserTests(unittest.TestCase):
     def test_author_labels(self):
         for src, author in [(HOT, "thsottiaux"), (HOT, "ajambrosino"), (GEMINI, "_mohansolo")]:
             item = replace(record(src), urls=(f"https://x.com/{author}/status/{NEW}",))
-            self.assertIn(f"推文作者：@{author}（已核验核心关注账号）", m.describe(item, NOW))
+            self.assertIn(f"推文作者：@{author}（链接账号与关注名单匹配，请点原帖确认）", m.describe(item, NOW))
         item = hot_event(posts=[{"url": url(OLD)}, {"url": f"https://x.com/_AnshulR/status/{EARLIER}"},
                                 {"url": url(int(OLD) + 1)}])
         body = m.describe(item, NOW)
-        self.assertEqual(body.count("@thsottiaux（已核验核心关注账号）"), 1)
-        self.assertIn("@_anshulr（非核心关注账号，请点击原帖核实）", body)
+        self.assertEqual(body.count("@thsottiaux（链接账号与关注名单匹配，请点原帖确认）"), 1)
+        self.assertIn("@_anshulr（链接账号不在关注名单内，请点原帖核实）", body)
         self.assertIn("推文作者：来源未提供原帖链接（请打开来源页核实）", m.describe(record(), NOW))
 
     def test_utc_and_empty_body(self):

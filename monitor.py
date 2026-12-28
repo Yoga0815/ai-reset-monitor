@@ -51,6 +51,13 @@ class Event:
     source: Source
     urls: tuple
     when: datetime
+    kinds: tuple = ()
+
+    @property
+    def all_kinds(self):
+        order = ("reset", "banked")
+        found = set(self.kinds or (self.kind,))
+        return tuple(k for k in order if k in found) + tuple(sorted(found - set(order)))
 
     @property
     def fallback(self):
@@ -327,8 +334,19 @@ def register_posts(item, seen):
     return None if claimed else item
 
 
+def merge_kind(existing, extra):
+    if existing.product != extra.product or extra.kind in existing.all_kinds:
+        return existing
+    kinds = tuple(k for k in ("reset", "banked") if k in existing.all_kinds or k == extra.kind)
+    summary = existing.summary
+    if extra.summary and extra.summary not in summary:
+        summary = f"{summary} / {extra.summary}"[:600]
+    return replace(existing, kinds=kinds, summary=summary)
+
+
 def merge(events, seen, now=None, baseline=None, initialized=()):
     fresh = []
+    fresh_by_key = {}
     # Register IDs first so a date-only copy in this batch can't hide a second reset.
     initial_seen = set(seen)
     for item in sorted(events, key=lambda x: (
@@ -338,8 +356,14 @@ def merge(events, seen, now=None, baseline=None, initialized=()):
         x.product, x.when, x.urls, x.summary,
     )):
         if item.urls:
+            raw = item
             item = register_posts(item, seen)
             if item is None:
+                for key in raw.keys:
+                    if key in fresh_by_key:
+                        idx = fresh_by_key[key]
+                        fresh[idx] = merge_kind(fresh[idx], raw)
+                        break
                 continue
         else:
             known = any(prefix + alias in seen for group in aliases(item)
@@ -351,7 +375,10 @@ def merge(events, seen, now=None, baseline=None, initialized=()):
             continue
         if baseline and item.source.name not in initialized and item.when <= baseline:
             continue
+        idx = len(fresh)
         fresh.append(item)
+        for key in item.keys:
+            fresh_by_key[key] = idx
     return fresh
 
 
@@ -385,10 +412,11 @@ def describe(item, now):
     authors = sorted({match[1].lower() for url in item.urls if (match := STATUS.search(url))})
     labels = []
     for author in authors:
-        status = "已核验核心关注账号" if author in AUTHORS[item.product] else "非核心关注账号，请点击原帖核实"
+        status = "链接账号与关注名单匹配，请点原帖确认" if author in AUTHORS[item.product] else "链接账号不在关注名单内，请点原帖核实"
         labels.append(f"@{author}（{status}）")
+    benefit = " + ".join(LABEL[kind] for kind in item.all_kinds)
     return "\n".join([
-        f"【{PRODUCTS[item.product]}】{LABEL[item.kind]}",
+        f"【{PRODUCTS[item.product]}】{benefit}",
         f"摘要：{item.summary}",
         f"首发检测来源：{item.source.name}",
         f"发现时间：{now}（北京时间 UTC+8）",
