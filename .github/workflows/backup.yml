@@ -1,0 +1,51 @@
+name: Monitor timer
+
+on:
+  schedule:
+    # Replenish the queue when GitHub's cron service is available.
+    - cron: '23 * * * *'
+  workflow_dispatch:
+
+# Only one timer runs at a time. A new scheduled run can wait for the current batch.
+concurrency:
+  group: reset-monitor-timer
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    # The GitHub environment holds each slot for 10 minutes before starting a runner.
+    # 42 serial slots cover about seven hours even if cron misses multiple hours.
+    environment:
+      name: reset-timer-10m
+      deployment: false
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        slot: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+               15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+               29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42]
+    steps:
+      - name: Request a check only if the monitor is overdue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/monitor.yml/runs?per_page=10")
+          if jq -e 'any(.workflow_runs[]; .status != "completed")' <<< "$runs" >/dev/null; then
+            echo "A check is active or queued"
+            exit 0
+          fi
+          last=$(jq '[.workflow_runs[] | select(.conclusion == "success") | .run_started_at | fromdateiso8601] | max // 0' <<< "$runs")
+          if (( $(date +%s) - last < 540 )); then
+            echo "A recent check succeeded"
+            exit 0
+          fi
+          echo "No successful check in the last nine minutes. Requesting a fresh scan."
+          gh workflow run monitor.yml --repo "$GITHUB_REPOSITORY" --ref main

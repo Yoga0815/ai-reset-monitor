@@ -87,7 +87,7 @@ class DedupTests(unittest.TestCase):
         self.assertEqual(merged.all_kinds, ("reset", "banked"))
         self.assertIn("full reset", merged.summary)
         self.assertIn("banked credit", merged.summary)
-        self.assertIn("【Codex（GPT）】额度重置 + 重置券", m.describe(merged, NOW))
+        self.assertEqual(m.notification([merged], [first, copy], NOW)[0], "【Codex（GPT）】额度重置 + 重置券")
         self.assertEqual(other, second)
         self.assertEqual(m.merge([copy, second], seen), [])
         self.assertIn("date:codex:banked:2026-12-29", seen)
@@ -104,8 +104,9 @@ class DedupTests(unittest.TestCase):
             fresh = m.merge(batch, seen)
             self.assertEqual(len(fresh), 1)
             self.assertEqual(fresh[0].all_kinds, ("reset", "banked"))
-            body = m.describe(fresh[0], NOW)
-            self.assertIn("【Codex（GPT）】额度重置 + 重置券", body)
+            subject, body = m.notification(fresh, batch, NOW)
+            self.assertEqual(subject, "【Codex（GPT）】额度重置 + 重置券")
+            self.assertIn("额度重置 + 重置券", body)
             self.assertIn("完整额度重置", body)
             self.assertIn("额外存入重置卡", body)
 
@@ -205,17 +206,55 @@ class DedupTests(unittest.TestCase):
         self.assertEqual(m.merge([current], set(), NOW), [current])
 
 
+class NotificationTests(unittest.TestCase):
+    def test_only_active_products_and_one_section_per_product(self):
+        gemini = record(GEMINI, summary="Gemini news")
+        reset = record(number=OLD, summary="first reset")
+        later = record(number=NEW, summary="second reset")
+        copy = replace(reset, source=COST)
+        rows = [gemini, reset, later, copy]
+        for selected, products in [([gemini], [GEMINI]), ([reset, later], [HOT]),
+                                   ([gemini, reset, later], [GEMINI, HOT])]:
+            subject, body = m.notification(selected, rows, NOW)
+            for src in (HOT, GEMINI):
+                label = m.PRODUCTS[src.product]
+                self.assertEqual(subject.count(label), int(src in products))
+                self.assertEqual(body.count("【" + label + "】"), int(src in products))
+            if HOT in products:
+                self.assertIn(COST.page, body)
+                self.assertIn(HOT.page, body)
+                self.assertLess(body.index("second reset"), body.index("first reset"))
+                self.assertEqual(body.count(url(OLD)), 1)
+            else:
+                self.assertNotIn(COST.page, body)
+                self.assertNotIn(HOT.page, body)
+            self.assertNotIn("重置券", subject)
+
+    def test_window_and_post_delay(self):
+        item = hot_event(posts=[{"url": url(NEW), "publishedAt": NOW.isoformat()}],
+                         schedule={"precision": "date", "from": "2026-12-29T00:00:00-08:00",
+                                   "through": "2026-12-30T00:00:00-08:00"})
+        copy = replace(item, source=TRACKER, schedule="")
+        subject, body = m.notification([copy], [copy, item], NOW + timedelta(minutes=133))
+        self.assertIn("2026-12-29 16:00 至 2026-12-30 16:00", body)
+        self.assertIn("2026-12-28 20:00:00", body)
+        self.assertIn("2小时13分0秒", body)
+        self.assertEqual(m.beijing_window({"precision": "deadline",
+                         "through": "2026-07-01T16:00:00-07:00"}), "预计 2026-07-02 07:00 前")
+        self.assertEqual(m.beijing_window(None), "")
+
+
 class ParserTests(unittest.TestCase):
     def test_author_labels(self):
         for src, author in [(HOT, "thsottiaux"), (HOT, "ajambrosino"), (GEMINI, "_mohansolo")]:
             item = replace(record(src), urls=(f"https://x.com/{author}/status/{NEW}",))
-            self.assertIn(f"推文作者：@{author}（链接账号与关注名单匹配，请点原帖确认）", m.describe(item, NOW))
+            self.assertIn(f"推文作者：@{author}（链接账号与关注名单匹配，请点原帖确认）", m.describe(item, NOW, [src]))
         item = hot_event(posts=[{"url": url(OLD)}, {"url": f"https://x.com/_AnshulR/status/{EARLIER}"},
                                 {"url": url(int(OLD) + 1)}])
-        body = m.describe(item, NOW)
+        body = m.describe(item, NOW, [HOT])
         self.assertEqual(body.count("@thsottiaux（链接账号与关注名单匹配，请点原帖确认）"), 1)
         self.assertIn("@_anshulr（链接账号不在关注名单内，请点原帖核实）", body)
-        self.assertIn("推文作者：来源未提供原帖链接（请打开来源页核实）", m.describe(record(), NOW))
+        self.assertIn("推文作者：来源未提供原帖链接（请打开来源页核实）", m.describe(record(), NOW, [HOT]))
 
     def test_utc_and_empty_body(self):
         row = {"createdAt": "2026-12-28T01:00:00+08:00"}
@@ -501,7 +540,7 @@ class WorkflowTests(unittest.TestCase):
         top, jobs = self.workflow.split("\njobs:\n")
         monitor, save = jobs.split("\n  save-state:\n")
         self.assertIn("permissions:\n  contents: read", top)
-        self.assertIn("cron: '4,19,34,49 * * * *'", top)
+        self.assertIn("cron: '7,17,27,37,47,57 * * * *'", top)
         self.assertIn("group: ai-reset-monitor\n  cancel-in-progress: false", top)
         self.assertIn("permissions:\n      contents: read", monitor)
         self.assertNotIn("contents: write", monitor)

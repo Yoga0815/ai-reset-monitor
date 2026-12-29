@@ -2,10 +2,10 @@ name: AI reset monitor
 
 on:
   schedule:
-    # 避开整点和整刻钟的拥堵，每 15 分钟检查一次。GitHub 仍可能延迟或跳过调度。
+    # 每 10 分钟请求检查一次，避开整点。GitHub 仍可能延迟或跳过调度。
     # 公开仓库连续 60 天没有活动（例如长期无提交）可能被自动停用定时任务。
     # 遇到休眠时在 Actions 页面重新启用工作流。
-    - cron: '4,19,34,49 * * * *'
+    - cron: '7,17,27,37,47,57 * * * *'
   workflow_dispatch:
 
 permissions:

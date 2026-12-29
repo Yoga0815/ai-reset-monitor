@@ -7,6 +7,7 @@ import smtplib
 import ssl
 import sys
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -52,6 +53,7 @@ class Event:
     urls: tuple
     when: datetime
     kinds: tuple = ()
+    schedule: str = ""
 
     @property
     def all_kinds(self):
@@ -167,6 +169,22 @@ def announcement(text, product):
     return None
 
 
+def beijing_window(schedule):
+    if not isinstance(schedule, dict):
+        return ""
+    start = publication(schedule.get("from"))
+    end = publication(schedule.get("through"))
+    if not end:
+        return ""
+    finish = end.astimezone(BJ).strftime("%Y-%m-%d %H:%M")
+    if schedule.get("precision") == "deadline":
+        return f"预计 {finish} 前"
+    if schedule.get("precision") == "date" and start and start < end:
+        begin = start.astimezone(BJ).strftime("%Y-%m-%d %H:%M")
+        return f"预计 {begin} 至 {finish} 之间，具体时刻待公布"
+    return ""
+
+
 def aihot(src, data):
     obj = json.loads(data)
     product = src.product
@@ -184,6 +202,7 @@ def aihot(src, data):
         timestamp = publication(post.get("publishedAt")) or publication(row.get("createdAt"))
         item = event(src, product, KINDS[row["type"]], timestamp or row.get("createdAt") or row.get("occurredOn"),
                      summary, recent)
+        item = replace(item, schedule=beijing_window(row.get("schedule")))
         # The UTC calendar alias can come from the site even when X gives a more precise age.
         if timestamp and item.when.date() != timestamp.date():
             return replace(item, day=timestamp.date().isoformat())
@@ -266,17 +285,20 @@ def error_code(exc):
 
 def collect():
     events, counts, errors = [], {}, {}
-    for src in SOURCES:
-        try:
-            items = fetch(src)
-            if not items:
-                raise ValueError("no matching records, check schema")
-            events.extend(items)
-            counts[src.name] = len(items)
-            print(f"{src.name} HTTP 200 | {len(items)} records", flush=True)
-        except Exception as exc:
-            errors[src.name] = error_code(exc)
-            print(f"{src.name} ERROR {errors[src.name]}", flush=True)
+    # Start all requests together, but keep the configured source order for merging.
+    with ThreadPoolExecutor(max_workers=len(SOURCES)) as pool:
+        jobs = {src: pool.submit(fetch, src) for src in SOURCES}
+        for src, job in jobs.items():
+            try:
+                items = job.result()
+                if not items:
+                    raise ValueError("no matching records, check schema")
+                events.extend(items)
+                counts[src.name] = len(items)
+                print(f"{src.name} HTTP 200 | {len(items)} records", flush=True)
+            except Exception as exc:
+                errors[src.name] = error_code(exc)
+                print(f"{src.name} ERROR {errors[src.name]}", flush=True)
     return events, counts, errors
 
 
@@ -408,22 +430,64 @@ def send(subject, body):
                     server.close()
 
 
-def describe(item, now):
+def describe(item, now, sources):
     authors = sorted({match[1].lower() for url in item.urls if (match := STATUS.search(url))})
     labels = []
     for author in authors:
         status = "链接账号与关注名单匹配，请点原帖确认" if author in AUTHORS[item.product] else "链接账号不在关注名单内，请点原帖核实"
         labels.append(f"@{author}（{status}）")
     benefit = " + ".join(LABEL[kind] for kind in item.all_kinds)
-    return "\n".join([
-        f"【{PRODUCTS[item.product]}】{benefit}",
-        f"摘要：{item.summary}",
-        f"首发检测来源：{item.source.name}",
-        f"发现时间：{now}（北京时间 UTC+8）",
-        "推文作者：" + ("、".join(labels) or "来源未提供原帖链接（请打开来源页核实）"),
-        "原始 X：" + (" ".join(item.urls) or "来源未提供"),
-        f"来源页：{item.source.page}",
-    ])
+    lines = [f"• {benefit}｜{item.summary}"]
+    if item.schedule:
+        lines.append(f"重置时间（北京）：{item.schedule}")
+    if item.urls:
+        posted = item.when.astimezone(BJ).strftime("%Y-%m-%d %H:%M:%S")
+        seconds = int((now - item.when).total_seconds())
+        hours, left = divmod(seconds, 3600)
+        delay = (f"{hours}小时" if hours else "") + f"{left // 60}分{left % 60}秒"
+        if seconds < 0:
+            delay = "时间待核实"
+        lines.append(f"原帖发布：{posted} · 发现延迟：{delay}")
+    else:
+        lines.append("原帖发布时间未知，无法计算延迟")
+    lines.append("推文作者：" + ("、".join(labels) or "来源未提供原帖链接（请打开来源页核实）"))
+    if item.urls:
+        lines.append("原始 X：" + " ".join(item.urls))
+    lines.extend(f"来源：{src.name}  {src.page}" for src in sources)
+    return "\n".join(lines)
+
+
+def notification(fresh, events, now):
+    """Group only new announcements and collect matching links from this scan."""
+    groups = {}
+    by_id = {}
+    for row in events:
+        for key in row.keys:
+            by_id.setdefault(key, []).append(row)
+    for item in fresh:
+        groups.setdefault(item.product, []).append(item)
+
+    titles = []
+    local = now.astimezone(BJ).strftime("%Y-%m-%d %H:%M:%S")
+    sections = [f"发现时间：{local}（北京时间） · {len(fresh)} 条新公告"]
+    for product, items in groups.items():
+        kinds = {kind for item in items for kind in item.all_kinds}
+        benefits = " + ".join(label for kind, label in LABEL.items() if kind in kinds)
+        titles.append(f"【{PRODUCTS[product]}】{benefits}")
+        entries = [f"【{PRODUCTS[product]}】"]
+        for item in sorted(items, key=lambda row: row.when, reverse=True):
+            sources = [item.source]
+            for key in item.keys:
+                for other in by_id[key]:
+                    if other.product != product:
+                        continue
+                    if other.source not in sources:
+                        sources.append(other.source)
+                    if not item.schedule and other.urls[0] == item.urls[0] and other.schedule:
+                        item = replace(item, schedule=other.schedule)
+            entries.append(describe(item, now, sources))
+        sections.append("\n\n".join(entries))
+    return "｜".join(titles), "\n\n".join(sections)
 
 
 def save_state(state):
@@ -472,9 +536,7 @@ def main(now=None):
         send("多源监控已启动", f"发现时间：{local}（北京时间 UTC+8）\n已建立历史基准。\n"
              f"成功源（去重前）：\n{successes}\n失败源：{'、'.join(errors) or '无'}")
     elif fresh:
-        subject = "、".join(sorted({PRODUCTS[x.product] for x in fresh}))
-        send(f"【{subject}】{len(fresh)} 条额度重置或重置券公告",
-             "\n\n".join(describe(item, local) for item in fresh))
+        send(*notification(fresh, events, now))
 
     if pending:
         # A failed second delivery must not replay the already accepted reset email.
