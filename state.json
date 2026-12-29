@@ -22,6 +22,7 @@
     "date:antigravity:reset:2026-12-01",
     "date:antigravity:reset:2026-12-05",
     "date:antigravity:reset:2026-12-24",
+    "date:antigravity:reset:2026-12-28",
     "date:codex:banked:2026-06-12",
     "date:codex:banked:2026-06-18",
     "date:codex:banked:2026-06-26",
@@ -132,6 +133,7 @@
     "date:codex:reset:2026-12-25",
     "date:codex:reset:2026-12-27",
     "date:codex:reset:2026-12-28",
+    "date:codex:reset:2026-12-29",
     "fallback:codex:banked:2026-09-29",
     "fallback:codex:reset:2026-12-15",
     "x_status:1968163721034994139",
@@ -318,7 +320,10 @@
     "x_status:2136995622184190262",
     "x_status:2136995636528726368",
     "x_status:2136995950824673692",
-    "x_status:2137338978378641753"
+    "x_status:2137338978378641753",
+    "x_status:2137657618319728735",
+    "x_status:2137685978311720999",
+    "x_status:2137714741552595054"
   ],
   "initialized_sources": [
     "AIHOT Antigravity",
