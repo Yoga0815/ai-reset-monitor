@@ -336,12 +336,7 @@
   ],
   "source_failures": {
     "AIHOT Codex": {
-      "count": 2,
-      "alerted": false,
-      "error": "HTTPError(522)"
-    },
-    "AIHOT Antigravity": {
-      "count": 2,
+      "count": 3,
       "alerted": false,
       "error": "HTTPError(522)"
     }
