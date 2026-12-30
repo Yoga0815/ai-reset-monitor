@@ -337,7 +337,7 @@
     "Reset Tracker"
   ],
   "source_failures": {
-    "AIHOT Antigravity": {
+    "AIHOT Codex": {
       "count": 1,
       "alerted": false,
       "error": "HTTPError(522)"
