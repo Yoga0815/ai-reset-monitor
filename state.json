@@ -327,7 +327,8 @@
     "x_status:2137685978311720999",
     "x_status:2137714741552595054",
     "x_status:2138086935554113935",
-    "x_status:2138488687654748540"
+    "x_status:2138488687654748540",
+    "x_status:2138509638547222619"
   ],
   "initialized_sources": [
     "AIHOT Antigravity",
@@ -338,18 +339,7 @@
     "OpenTandem gemini",
     "Reset Tracker"
   ],
-  "source_failures": {
-    "AIHOT Codex": {
-      "count": 1,
-      "alerted": false,
-      "error": "HTTPError(522)"
-    },
-    "AIHOT Antigravity": {
-      "count": 3,
-      "alerted": false,
-      "error": "HTTPError(522)"
-    }
-  },
+  "source_failures": {},
   "baseline_at": "2026-12-28T10:48:36.270078+00:00",
   "last_heartbeat_at": "2026-12-28T10:48:36.270078+00:00"
 }
