@@ -23,6 +23,7 @@
     "date:antigravity:reset:2026-12-05",
     "date:antigravity:reset:2026-12-24",
     "date:antigravity:reset:2026-12-28",
+    "date:antigravity:reset:2027-01-01",
     "date:codex:banked:2026-06-12",
     "date:codex:banked:2026-06-18",
     "date:codex:banked:2026-06-26",
@@ -332,7 +333,8 @@
     "x_status:2138509638547222619",
     "x_status:2138759663550452084",
     "x_status:2138805081932001443",
-    "x_status:2138808731119014071"
+    "x_status:2138808731119014071",
+    "x_status:2139131737057951781"
   ],
   "initialized_sources": [
     "AIHOT Antigravity",
