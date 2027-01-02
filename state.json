@@ -348,7 +348,7 @@
   ],
   "source_failures": {
     "AIHOT Codex": {
-      "count": 3,
+      "count": 4,
       "alerted": false,
       "error": "HTTPError(522)"
     }
